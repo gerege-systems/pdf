@@ -22,6 +22,11 @@ denial-of-service hardening for hostile input (2026-10-21):
 - objects nested deeper than 1000 levels (arrays, dictionaries, `N G obj` definitions) are reported as
   malformed instead of exhausting the goroutine stack, which is a fatal error `recover` cannot catch
   (2026-11-04).
+- each object stream is decoded once per Reader (a kept copy, `Options.MaxObjStmCache`, default 8 MiB),
+  with results identical to decoding it on every lookup; reference cycles inside one lookup, out-of-range
+  predictor parameters and absurd cross-reference sizes are parse errors (2026-12-02);
+- `NewReaderOptions` with a `Budget` bounds the bytes read and decoded by one or more Readers; past a
+  limit lookups fail with `*BudgetError` (`errors.Is(err, ErrBudgetExceeded)`) (2026-12-02).
 
 ### Why a separate module path
 
@@ -35,7 +40,8 @@ of object streams bypasses our zip-bomb pre-check, and its unbounded object cach
 large legitimate PDF from 41 MiB to 435 MiB. The `github.com/digitorus/pdfsign` revision we test against also
 still targets the v0.1.x API.
 
-`go 1.17` and the exported API stay as in v0.1.2; parser behaviour for well-formed documents is unchanged.
+`go 1.17` and the exported API of v0.1.2 stay (v0.1.5 adds `NewReaderOptions`, `Options`, `Budget`,
+`BudgetError`, `ErrBudgetExceeded`); parser behaviour for well-formed documents is unchanged.
 
 ---
 

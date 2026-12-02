@@ -7,6 +7,7 @@
 package pdf
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -20,7 +21,6 @@ import (
 //	string, a PDF string literal
 //	keyword, a PDF keyword
 //	name, a PDF name without the leading slash
-//
 type token interface{}
 
 // A name is a PDF name, without the leading slash.
@@ -47,7 +47,8 @@ type buffer struct {
 	key         []byte
 	useAES      bool
 	objptr      objptr
-	depth       int // readObject recursion depth (see maxObjectDepth)
+	depth       int     // readObject recursion depth (see maxObjectDepth)
+	budget      *Budget // charged every byte loaded; nil: no limit
 }
 
 // newBuffer returns a new buffer reading from r at the given offset.
@@ -90,6 +91,10 @@ func (b *buffer) reload() bool {
 	n := cap(b.buf) - int(b.offset%int64(cap(b.buf)))
 	n, err := b.r.Read(b.buf[:n])
 	if n == 0 && err != nil {
+		var be *BudgetError
+		if errors.As(err, &be) {
+			panic(be)
+		}
 		b.buf = b.buf[:0]
 		b.pos = 0
 		b.realPos = 0
@@ -100,10 +105,23 @@ func (b *buffer) reload() bool {
 		b.errorf("malformed PDF: reading at offset %d: %v", b.offset, err)
 		return false
 	}
+	if b.budget != nil {
+		if be := b.budget.charge(chargeRead, int64(n)); be != nil {
+			panic(be)
+		}
+	}
 	b.offset += int64(n)
 	b.buf = b.buf[:n]
 	b.pos = 0
 	return true
+}
+
+// refundUnread gives back to the budget the loaded bytes the parser did not consume, so that
+// a lookup is charged what it read rather than whole 4 KiB loads.
+func (b *buffer) refundUnread() {
+	if b.budget != nil && b.pos >= 0 && b.pos < len(b.buf) {
+		b.budget.charge(chargeRead, -int64(len(b.buf)-b.pos))
+	}
 }
 
 func (b *buffer) seekForward(offset int64) {
