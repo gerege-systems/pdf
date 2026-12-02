@@ -3,8 +3,10 @@
 // text of each page. CI builds it against v0.1.4 and against the change under review and
 // requires byte-identical output for every PDF of the e-ID SDK corpus (.github/workflows/ci.yml).
 //
-// A panic is printed as "panic" without its message: v0.1.4 failed some malformed object-stream
-// offsets with a runtime error where later versions report a parse error.
+// Failures are printed without their message — "panic", "open failed", "decode failed": v0.1.4
+// failed some malformed inputs with a runtime error where later versions report a parse error,
+// and v0.1.5 rejects out-of-range predictor and cross-reference parameters up front (a panic or
+// an open error) where v0.1.4 failed later (a read error) or ran out of memory.
 package main
 
 import (
@@ -34,14 +36,19 @@ func main() {
 	fmt.Fprintf(w, "file %x %d\n", sum, len(data))
 
 	var r *pdf.Reader
-	fmt.Fprintf(w, "open %s\n", try(func() string {
+	open := try(func() string {
 		var err error
 		r, err = pdf.NewReader(bytesReaderAt(data), int64(len(data)))
 		if err != nil {
-			return "error " + err.Error()
+			r = nil
+			return "failed"
 		}
 		return "ok"
-	}))
+	})
+	if open == "panic" {
+		open = "failed"
+	}
+	fmt.Fprintf(w, "open %s\n", open)
 	if r == nil {
 		return
 	}
@@ -53,9 +60,14 @@ func main() {
 			v := r.Resolve(p, p)
 			s := v.String()
 			if v.Kind() == pdf.Stream {
-				h := sha256.New()
-				n, err := io.Copy(h, v.Reader())
-				s += fmt.Sprintf(" decoded %d %x %v", n, h.Sum(nil), err)
+				s += " " + decode(func() string {
+					h := sha256.New()
+					n, err := io.Copy(h, v.Reader())
+					if err != nil {
+						return "decode failed"
+					}
+					return fmt.Sprintf("decoded %d %x", n, h.Sum(nil))
+				})
 			}
 			return s
 		}))
@@ -98,4 +110,12 @@ func (b bytesReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+// decode is try with a panic reported as a decode failure.
+func decode(f func() string) string {
+	if s := try(f); s != "panic" {
+		return s
+	}
+	return "decode failed"
 }
