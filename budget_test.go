@@ -139,10 +139,18 @@ func outcome(r *Reader, id uint32) (s string) {
 // rawObjStmPDF: object stream 2 holding raw decoded data (header + objects) with the given /N,
 // /First; objects 1, 3, 4, 5 are listed in the xref as members of 2.
 func rawObjStmPDF(data []byte, n, first int, compressed []byte) []byte {
+	return rawObjStmPDFParms(data, n, first, compressed, "")
+}
+
+// rawObjStmPDFParms: as rawObjStmPDF with /DecodeParms parms (compressed must then be given).
+func rawObjStmPDFParms(data []byte, n, first int, compressed []byte, parms string) []byte {
 	if compressed == nil {
 		compressed = deflate(data)
 	}
-	body := fmt.Sprintf("<< /Type /ObjStm /N %d /First %d /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream", n, first, len(compressed), compressed)
+	if parms != "" {
+		parms = "/DecodeParms " + parms
+	}
+	body := fmt.Sprintf("<< /Type /ObjStm /N %d /First %d /Filter /FlateDecode %s /Length %d >>\nstream\n%s\nendstream", n, first, parms, len(compressed), compressed)
 	return testDoc{plain: map[int]string{2: body}, inStm: map[int]int{1: 2, 3: 2, 4: 2, 5: 2}}.bytes()
 }
 
@@ -154,32 +162,39 @@ func TestObjStmCacheMatchesUncached(t *testing.T) {
 	full = append(full, []byte("<</A 1>> [1 2] (str) ")...)
 	truncated := deflate(full)
 	truncated = truncated[:len(truncated)-6]
+	// PNG-Up rows of 5 columns; the last row is cut short, and a variant has a bad row tag.
+	predData := []byte("1 0 3 4 [7] [8] 9")
+	predShort := deflate(pngUpRaw(predData, 5, -1))
+	predBadTag := deflate(pngUpRaw(predData, 5, 1))
 	cases := []struct {
 		name     string
 		data     string
 		n, first int
 		z        []byte
+		parms    string
 	}{
-		{"well formed", "1 0 3 9 4 16 << /A 1 >> [1 2 3] (text)", 3, 13, nil},
-		{"duplicate number: first pair wins", "1 0 1 6 3 12 [1] [2] [3]", 3, 13, nil},
-		{"non-integer offset reads 0", "1 2.5 3 x 4 7 [1] [2] [3]", 3, 12, nil},
-		{"offset past the end", "1 0 3 999 [1]", 2, 10, nil},
-		{"negative offset", "1 0 3 -20 [1] [2]", 2, 10, nil},
-		{"offset back into the header", "1 0 3 -9 [1] [2]", 2, 10, nil},
-		{"N overstates the pairs", "1 0 3 4 [1] [2]", 50, 8, nil},
-		{"N understates the pairs", "1 0 3 4 [1] [2]", 1, 8, nil},
-		{"bad token after the first pair", "1 0 ) 3 4 [1] [2]", 3, 10, nil},
-		{"stream member", "1 0 << /Length 3 >> stream\nabc\nendstream", 1, 4, nil},
-		{"member is a reference", "1 0 3 6 5 0 R 7", 2, 8, nil},
-		{"data ends in the header", "1 0 3", 2, 3, nil},
-		{"header ends the data", "1 0 3 0", 2, 6, nil},
-		{"truncated zlib", string(full), 3, 13, truncated},
-		{"long header, backward offset", long + "1 -12000 3 0 [7]", 3002, len(long) + 16, nil},
-		{"long header, forward offset", long + "1 0 3 4 [7] [8]", 3002, len(long) + 16, nil},
+		{"well formed", "1 0 3 11 4 19 << /A 1 >> [1 2 3] (text)", 3, 14, nil, ""},
+		{"duplicate number: first pair wins", "1 0 1 6 3 12 [1] [2] [3]", 3, 13, nil, ""},
+		{"non-integer offset reads 0", "1 2.5 3 x 4 7 [1] [2] [3]", 3, 12, nil, ""},
+		{"offset past the end", "1 0 3 999 [1]", 2, 10, nil, ""},
+		{"negative offset", "1 0 3 -20 [1] [2]", 2, 10, nil, ""},
+		{"offset back into the header", "1 0 3 -9 [1] [2]", 2, 10, nil, ""},
+		{"N overstates the pairs", "1 0 3 4 [1] [2]", 50, 8, nil, ""},
+		{"N understates the pairs", "1 0 3 4 [1] [2]", 1, 8, nil, ""},
+		{"bad token after the first pair", "1 0 ) 3 4 [1] [2]", 3, 10, nil, ""},
+		{"stream member", "1 0 << /Length 3 >> stream\nabc\nendstream", 1, 4, nil, ""},
+		{"member is a reference", "1 0 3 6 5 0 R 7", 2, 8, nil, ""},
+		{"data ends in the header", "1 0 3", 2, 3, nil, ""},
+		{"header ends the data", "1 0 3 0", 2, 6, nil, ""},
+		{"truncated zlib", string(full), 3, 13, truncated, ""},
+		{"long header, backward offset", long + "1 -12000 3 0 [7]", 3002, len(long) + 13, nil, ""},
+		{"long header, forward offset", long + "1 0 3 4 [7] [8]", 3002, len(long) + 8, nil, ""},
+		{"predictor, short last row", "", 2, 8, predShort, "<< /Predictor 12 /Columns 5 >>"},
+		{"predictor, bad row tag", "", 2, 8, predBadTag, "<< /Predictor 12 /Columns 5 >>"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			doc := rawObjStmPDF([]byte(tc.data), tc.n, tc.first, tc.z)
+			doc := rawObjStmPDFParms([]byte(tc.data), tc.n, tc.first, tc.z, tc.parms)
 			cached := openOpts(t, doc, nil)
 			uncached := openOpts(t, doc, &Options{MaxObjStmCache: -1})
 			for _, id := range []uint32{1, 3, 4, 5, 3, 1} {
@@ -189,18 +204,69 @@ func TestObjStmCacheMatchesUncached(t *testing.T) {
 			}
 		})
 	}
+	// Positive controls: the comparison above must not pass only because both sides fail.
+	for _, c := range []struct {
+		data     string
+		n, first int
+		z        []byte
+		parms    string
+		want     map[uint32]string
+	}{
+		{"1 0 3 11 4 19 << /A 1 >> [1 2 3] (text)", 3, 14, nil, "", map[uint32]string{1: "<</A 1>>", 3: "[1 2 3]", 4: `"text"`}},
+		{long + "1 0 3 4 [7] [8]", 3002, len(long) + 8, nil, "", map[uint32]string{1: "[7]", 3: "[8]"}},
+		{"", 2, 8, predShort, "<< /Predictor 12 /Columns 5 >>", map[uint32]string{1: "[7]", 3: "[8]"}},
+	} {
+		r := openOpts(t, rawObjStmPDFParms([]byte(c.data), c.n, c.first, c.z, c.parms), nil)
+		for id, want := range c.want {
+			if got := outcome(r, id); got != want {
+				t.Errorf("%.20q… object %d: %s, want %s", c.data, id, got, want)
+			}
+		}
+	}
+}
+
+// pngUpRaw encodes data as PNG-Up rows of cols bytes; the last row may be short. badRow ≥ 0
+// gives that row a tag other than 2.
+func pngUpRaw(data []byte, cols, badRow int) []byte {
+	var out []byte
+	prev := make([]byte, cols)
+	for row := 0; len(data) > 0; row++ {
+		n := cols
+		if n > len(data) {
+			n = len(data)
+		}
+		tag := byte(2)
+		if row == badRow {
+			tag = 1
+		}
+		out = append(out, tag)
+		for i := 0; i < n; i++ {
+			out = append(out, data[i]-prev[i])
+		}
+		copy(prev, data[:n])
+		data = data[n:]
+	}
+	return out
 }
 
 func FuzzObjStmCacheMatchesUncached(f *testing.F) {
-	f.Add([]byte("1 0 3 9 4 16 << /A 1 >> [1 2 3] (text)"), 3, 13)
-	f.Add([]byte("1 0 3 -9 [1] [2]"), 2, 10)
-	f.Add([]byte("1 0 ) 3 4 [1] [2]"), 3, 10)
-	f.Add([]byte("1 0 << /Length 3 >> stream\nabc\nendstream"), 1, 4)
-	f.Fuzz(func(t *testing.T, data []byte, n, first int) {
+	f.Add([]byte("1 0 3 9 4 16 << /A 1 >> [1 2 3] (text)"), 3, 13, 0)
+	f.Add([]byte("1 0 3 -9 [1] [2]"), 2, 10, 0)
+	f.Add([]byte("1 0 ) 3 4 [1] [2]"), 3, 10, 0)
+	f.Add([]byte("1 0 << /Length 3 >> stream\nabc\nendstream"), 1, 4, 0)
+	f.Add([]byte("1 0 3 4 [7] [8] 9"), 2, 8, 5)
+	f.Fuzz(func(t *testing.T, data []byte, n, first, cols int) {
 		if len(data) > 1<<16 || n < -1 || n > 1<<12 {
 			return
 		}
 		doc := rawObjStmPDF(data, n, first, nil)
+		if cols > 0 && cols <= 64 { // PNG-Up rows; a short last row, and a bad tag when cols is odd
+			bad := -1
+			if cols%2 == 1 {
+				bad = len(data) / cols / 2
+			}
+			doc = rawObjStmPDFParms(nil, n, first, deflate(pngUpRaw(data, cols, bad)), fmt.Sprintf("<< /Predictor 12 /Columns %d >>", cols))
+		}
 		cached, err := NewReaderOptions(bytes.NewReader(doc), int64(len(doc)), nil)
 		if err != nil {
 			return
@@ -239,13 +305,14 @@ func TestObjStmDecodedOnce(t *testing.T) {
 	doc := manyMembers(n)
 	pass := func(opts *Options) int64 {
 		r := openOpts(t, doc, opts)
+		base := opts.Budget.Decoded() // the xref table
 		arr := r.Resolve(objptr{}, objptr{1, 0})
 		for i := 0; i < arr.Len(); i++ {
 			if got := arr.Index(i).Key("N").Int64(); got != int64(i) {
 				t.Fatalf("member %d: /N %d", i, got)
 			}
 		}
-		return opts.Budget.Decoded()
+		return opts.Budget.Decoded() - base
 	}
 	once := pass(&Options{Budget: &Budget{}})
 	again := pass(&Options{Budget: &Budget{}, MaxObjStmCache: -1})
@@ -322,8 +389,8 @@ func TestReferenceCyclesPanic(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := resolvePanic(t, doc.bytes(), 3)
-			if p == nil {
-				t.Fatal("cyclic lookup resolved without error")
+			if err, ok := p.(error); !ok || !strings.Contains(err.Error(), "reference cycle") {
+				t.Fatalf("got %v, want the reference cycle error", p)
 			}
 		})
 	}
@@ -423,6 +490,8 @@ func TestXrefBounds(t *testing.T) {
 		"W":            strings.Replace(doc, "/W [1 4 2]", "/W [1 4000000000 2]", 1),
 		"Index":        strings.Replace(doc, "/Size 3", "/Size 3 /Index [4000000000 3]", 1),
 		"negative W":   strings.Replace(doc, "/W [1 4 2]", "/W [1 -4 2]", 1),
+		"zero W":       strings.Replace(doc, "/W [1 4 2]", "/W [0 0 0]", 1),
+		"Index total":  strings.Replace(doc, "/Size 3", "/Size 3 /Index [0 8000000 0 8000000]", 1),
 		"xref table":   xrefTablePDF("4000000000 1"),
 		"xref table 2": xrefTablePDF("8388608 1"),
 	} {
@@ -460,7 +529,7 @@ func TestBudget(t *testing.T) {
 	doc := manyMembers(400)
 
 	t.Run("decoded", func(t *testing.T) {
-		b := &Budget{MaxDecoded: 4096}
+		b := &Budget{MaxDecoded: 64 << 10} // the xref table takes ~13 KB of it
 		r := openOpts(t, doc, &Options{Budget: b, MaxObjStmCache: -1})
 		arr := r.Resolve(objptr{}, objptr{1, 0})
 		be := isBudgetPanic(func() {

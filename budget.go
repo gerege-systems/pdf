@@ -28,7 +28,7 @@ type Options struct {
 
 // DefaultMaxObjStmCache is the decoded object-stream bytes a Reader keeps by default.
 // An object stream that does not fit in what is left is not kept: its lookups decode it again.
-const DefaultMaxObjStmCache = 64 << 20
+const DefaultMaxObjStmCache = 8 << 20
 
 // Bounds on stream decode parameters. The FlateDecode PNG predictor allocates two rows of
 // 1+/Columns bytes; a /Columns of 10^9 was an unrecoverable out-of-memory. Real images and
@@ -43,6 +43,7 @@ const (
 const (
 	maxXrefEntries = 1 << 23 // object numbers (PDF 32000-1 Annex C: 8 388 607 indirect objects)
 	maxXrefWidth   = 32      // bytes in one /W field of a cross-reference stream
+	xrefEntryBytes = 32      // memory of one table entry, charged to Budget.MaxDecoded
 )
 
 // maxResolveDepth bounds how many indirect references one lookup may follow inside itself
@@ -53,8 +54,9 @@ const maxResolveDepth = 64
 // A Budget bounds the work of the Readers that share it. A zero limit means no limit.
 //
 // Read counts the bytes the parser consumes (from the file, and from decoded object streams
-// kept in memory) and the raw stream bytes read from the file; Decoded counts the bytes each
-// stream filter (FlateDecode, the PNG predictor) produces. Once a limit is passed the Budget
+// kept in memory), the raw stream bytes read from the file and the %%EOF search; Decoded counts
+// the bytes each stream filter (FlateDecode, the PNG predictor, and the inflated input the
+// predictor consumes) produces, and 32 bytes per cross-reference table entry. Once a limit is passed the Budget
 // stays exceeded: every later indirect lookup of a Reader using it panics with the
 // *BudgetError, and every stream read returns it as an error, so a caller that recovers a
 // parse error and carries on cannot keep doing work. Err reports it.
@@ -284,25 +286,39 @@ var errTooBig = errors.New("object stream larger than the cache")
 const bufferSize = 4096
 
 // decodeObjStm reads all of rd (at most limit bytes) with the requests a buffer reading it
-// would make. It records how the stream ends — the error after the data, or the decoder's
-// panic — so that a replay gives a buffer the same bytes, in the same pieces, with the same
-// ending a lazy read met. errTooBig: more than limit bytes.
+// would make, and stops where a buffer stops: at the first read that returns no data and an
+// error (buffer.reload ignores an error that comes with data). It records that ending — the
+// error, or the decoder's panic — so that a replay gives a buffer the same bytes, in the same
+// pieces, with the same ending a lazy read met. errTooBig: more than limit bytes.
 func decodeObjStm(rd io.Reader, limit int64) (s *objStm, err error) {
 	s = &objStm{}
 	var buf []byte
+	done := false
 	defer func() {
-		if p := recover(); p != nil {
-			if be, ok := p.(*BudgetError); ok {
-				panic(be)
-			}
-			s.data, s.tailErr, s.tailPanic = buf, nil, p
-			err = nil
+		if done {
+			return
 		}
+		p := recover()
+		if be, ok := p.(*BudgetError); ok {
+			panic(be)
+		}
+		s.data, s.tailErr, s.tailPanic = buf, nil, p
+		if p == nil { // panic(nil) under Go 1.17 semantics
+			s.tailPanic = "panic(nil) decoding object stream"
+		}
+		err = nil
 	}()
 	for {
 		req := bufferSize - len(buf)%bufferSize
 		if cap(buf)-len(buf) < req {
-			nb := make([]byte, len(buf), 2*cap(buf)+req)
+			c := 2*cap(buf) + req // grow geometrically, but never far past limit
+			if lim := limit + int64(bufferSize+req); int64(c) > lim {
+				c = int(lim)
+			}
+			if c < len(buf)+req {
+				c = len(buf) + req
+			}
+			nb := make([]byte, len(buf), c)
 			copy(nb, buf)
 			buf = nb
 		}
@@ -310,16 +326,22 @@ func decodeObjStm(rd io.Reader, limit int64) (s *objStm, err error) {
 		if n > 0 {
 			buf = buf[:len(buf)+n]
 			s.chunks = append(s.chunks, n)
-		}
-		if int64(len(buf)) > limit {
-			return nil, errTooBig
+			if int64(len(buf)) > limit {
+				done = true
+				return nil, errTooBig
+			}
+			continue
 		}
 		if rerr != nil {
+			done = true
 			var be *BudgetError
 			if errors.As(rerr, &be) {
 				panic(be)
 			}
-			s.data, s.tailErr = buf, rerr
+			// Keep exactly what was decoded: no spare capacity in the cache.
+			s.data = append([]byte(nil), buf...)
+			s.chunks = append([]int(nil), s.chunks...)
+			s.tailErr = rerr
 			return s, nil
 		}
 	}

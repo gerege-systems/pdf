@@ -22,7 +22,7 @@ denial-of-service hardening for hostile input (2026-10-21):
 - objects nested deeper than 1000 levels (arrays, dictionaries, `N G obj` definitions) are reported as
   malformed instead of exhausting the goroutine stack, which is a fatal error `recover` cannot catch
   (2026-11-04).
-- each object stream is decoded once per Reader (a kept copy, `Options.MaxObjStmCache`, default 64 MiB),
+- each object stream is decoded once per Reader (a kept copy, `Options.MaxObjStmCache`, default 8 MiB),
   with results identical to decoding it on every lookup; reference cycles inside one lookup, out-of-range
   predictor parameters and absurd cross-reference sizes are parse errors (2026-12-02);
 - `NewReaderOptions` with a `Budget` bounds the bytes read and decoded by one or more Readers; past a

@@ -294,6 +294,12 @@ EOFDetect:
 		}
 		return nil, err
 	}
+	if budget != nil {
+		// The table's memory (one xref per object number).
+		if berr := budget.charge(chargeDecoded, int64(len(xref))*xrefEntryBytes); berr != nil {
+			return nil, berr
+		}
+	}
 	r.xref = xref
 	r.trailer = trailer
 	r.trailerptr = trailerptr
@@ -452,7 +458,11 @@ func readXrefStreamData(r *Reader, strm stream, table []xref, size int64) ([]xre
 	for _, wid := range w {
 		wtotal += wid
 	}
+	if wtotal == 0 {
+		return nil, fmt.Errorf("invalid W array %v", objfmt(ww))
+	}
 	buf := make([]byte, wtotal)
+	entries := int64(0)
 	data := v.Reader()
 	for len(index) > 0 {
 		start, ok1 := index[0].(int64)
@@ -461,6 +471,9 @@ func readXrefStreamData(r *Reader, strm stream, table []xref, size int64) ([]xre
 			return nil, fmt.Errorf("malformed Index pair %v %v %T %T", objfmt(index[0]), objfmt(index[1]), index[0], index[1])
 		}
 		index = index[2:]
+		if entries += n; n < 0 || entries > maxXrefEntries {
+			return nil, fmt.Errorf("xref stream Index declares more than %d entries", maxXrefEntries)
+		}
 		for i := 0; i < int(n); i++ {
 			_, err := io.ReadFull(data, buf)
 			if err != nil {
@@ -1132,14 +1145,14 @@ func (r *Reader) streamReader(g *resolveGuard, v Value) io.Reader {
 }
 
 func (r *Reader) applyFilter(g *resolveGuard, rd io.Reader, name string, param Value) io.Reader {
-	rd = applyFilter(g, rd, name, param)
+	rd = applyFilter(g, r.budget, rd, name, param)
 	if r.budget != nil {
 		rd = &budgetReader{rd, r.budget, chargeDecoded}
 	}
 	return rd
 }
 
-func applyFilter(g *resolveGuard, rd io.Reader, name string, param Value) io.Reader {
+func applyFilter(g *resolveGuard, b *Budget, rd io.Reader, name string, param Value) io.Reader {
 	switch name {
 	default:
 		panic("unknown filter " + name)
@@ -1159,7 +1172,12 @@ func applyFilter(g *resolveGuard, rd io.Reader, name string, param Value) io.Rea
 			panic("pred")
 		case 12:
 			checkPredictorRow(g, param, columns)
-			return &pngUpReader{r: zr, hist: make([]byte, 1+columns), tmp: make([]byte, 1+columns)}
+			var in io.Reader = zr
+			if b != nil {
+				// The predictor may consume far more than it outputs (/Columns 0: nothing).
+				in = &budgetReader{zr, b, chargeDecoded}
+			}
+			return &pngUpReader{r: in, hist: make([]byte, 1+columns), tmp: make([]byte, 1+columns)}
 		}
 	}
 }
