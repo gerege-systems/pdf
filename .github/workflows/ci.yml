@@ -1,0 +1,103 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  changelog:
+    # Every PR adds a changelog.d/ fragment, or is the release that assembles them (changelog.d/README.md).
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: scripts/changelog.sh check-pr "${{ github.event.pull_request.base.sha }}"
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.18: the oldest toolchain with testing.F (the module itself stays go 1.17).
+        go: ["1.18", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+      - name: gofmt (files formatted since v0.1.5; name.go and ps.go keep their upstream layout)
+        run: |
+          out=$(gofmt -l budget.go budget_test.go read.go lex.go depth_test.go lex_test.go scripts/equiv)
+          test -z "$out" || { echo "$out"; exit 1; }
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: GOOS=linux GOARCH=amd64 go build ./...
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: go test -run '^$' -fuzz '^FuzzObjStmCacheMatchesUncached$' -fuzztime=60s .
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failure
+          path: testdata/fuzz/
+  # Equivalence with v0.1.4 on the e-ID Go SDK (its golden and validator corpus tests, pinned SHA):
+  # (1) the SDK's suite passes against both versions; (2) the validator's Extract result for every
+  # document the suite feeds it (EID_VALIDATE_CORPUS: input PDF + JSON per document and profile)
+  # is byte-identical; (3) scripts/equiv prints the same object graph, decoded streams and page
+  # text for every PDF in the SDK repository and in that corpus.
+  equivalence:
+    runs-on: ubuntu-latest
+    env:
+      SDK_SHA: 571b39d51b7e7104d067a4cce3263cfd6358fd9e
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pdf
+      - uses: actions/checkout@v4
+        with:
+          repository: gerege-systems/eid-mongolia-sdk-go
+          ref: ${{ env.SDK_SHA }}
+          path: sdk
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sdk/go.mod
+          cache-dependency-path: sdk/go.sum
+      - name: SDK suite, pdf v0.1.4
+        working-directory: sdk
+        run: EID_VALIDATE_CORPUS="$RUNNER_TEMP/corpus-a" go test -count=1 -p 1 ./...
+      - name: SDK suite, this pdf
+        working-directory: sdk
+        run: |
+          go mod edit -replace=github.com/gerege-systems/pdf=../pdf
+          EID_VALIDATE_CORPUS="$RUNNER_TEMP/corpus-b" go test -count=1 -p 1 ./...
+      - name: Extract corpus byte-identical
+        run: |
+          echo "corpus: $(ls "$RUNNER_TEMP/corpus-a" | wc -l) files, $(ls "$RUNNER_TEMP/corpus-a"/*.pdf | wc -l) PDFs"
+          diff -r "$RUNNER_TEMP/corpus-a" "$RUNNER_TEMP/corpus-b"
+      - name: Object graph byte-identical
+        run: |
+          cd pdf/scripts/equiv
+          go build -o "$RUNNER_TEMP/equiv-a" .
+          go mod edit -replace=github.com/gerege-systems/pdf=../..
+          go build -o "$RUNNER_TEMP/equiv-b" .
+          cd "$GITHUB_WORKSPACE"
+          { find sdk -name '*.pdf'; ls "$RUNNER_TEMP"/corpus-a/*.pdf; } | sort > "$RUNNER_TEMP/files"
+          mkdir -p "$RUNNER_TEMP/dump-a" "$RUNNER_TEMP/dump-b"
+          i=0; slow=0
+          while read -r f; do
+            i=$((i+1))
+            # v0.1.4 may take minutes on the quadratic object-stream documents: those are left out.
+            if ! timeout 60 "$RUNNER_TEMP/equiv-a" "$f" > "$RUNNER_TEMP/dump-a/$i"; then
+              echo "v0.1.4 slow or failed: $f"; rm -f "$RUNNER_TEMP/dump-a/$i"; slow=$((slow+1)); continue
+            fi
+            timeout 120 "$RUNNER_TEMP/equiv-b" "$f" > "$RUNNER_TEMP/dump-b/$i" || { echo "this pdf failed: $f"; exit 1; }
+          done < "$RUNNER_TEMP/files"
+          echo "compared $((i-slow)) of $i PDFs ($slow left out)"
+          diff -r "$RUNNER_TEMP/dump-a" "$RUNNER_TEMP/dump-b"
