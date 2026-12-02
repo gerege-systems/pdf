@@ -48,9 +48,9 @@ jobs:
           name: fuzz-failure
           path: testdata/fuzz/
   # Equivalence with v0.1.4 on the e-ID Go SDK (its golden and validator corpus tests, pinned SHA):
-  # (1) the SDK's suite passes against both versions; (2) the validator's Extract result for every
-  # document the suite feeds it (EID_VALIDATE_CORPUS: input PDF + JSON per document and profile)
-  # is byte-identical; (3) scripts/equiv prints the same object graph, decoded streams and page
+  # (1) the SDK's suite passes against both versions; (2) the validator's Extract result (both
+  # profiles, CorpusWriter JSON) for every document the suite feeds it (EID_VALIDATE_CORPUS) and every
+  # PDF in the SDK repository, replayed under each version, is byte-identical; (3) scripts/equiv prints the same object graph, decoded streams and page
   # text for every PDF in the SDK repository and in that corpus.
   equivalence:
     runs-on: ubuntu-latest
@@ -72,15 +72,55 @@ jobs:
       - name: SDK suite, pdf v0.1.4
         working-directory: sdk
         run: EID_VALIDATE_CORPUS="$RUNNER_TEMP/corpus-a" go test -count=1 -p 1 ./...
-      - name: SDK suite, this pdf
+      - name: Replay input (every PDF the suite extracted + every PDF in the SDK repository)
+        run: |
+          mkdir -p "$RUNNER_TEMP/replay-in"
+          cp "$RUNNER_TEMP"/corpus-a/*.pdf "$RUNNER_TEMP/replay-in/"
+          find sdk -name '*.pdf' | while read -r f; do cp "$f" "$RUNNER_TEMP/replay-in/repo-$(sha256sum "$f" | cut -c1-16).pdf"; done
+          echo "replay input: $(ls "$RUNNER_TEMP/replay-in" | wc -l) PDFs"
+          # The suite's own corpus is not comparable between runs (signatures are made with fresh keys), so the
+          # validator's Extract is replayed over one fixed input set under both library versions.
+          cat > sdk/pades/internal/validate/zz_pdflib_replay_test.go <<'GO'
+          package validate
+
+          import (
+          	"os"
+          	"path/filepath"
+          	"testing"
+          )
+
+          func TestPDFLibReplay(t *testing.T) {
+          	in, out := os.Getenv("EID_REPLAY_IN"), os.Getenv("EID_REPLAY_OUT")
+          	if in == "" || out == "" {
+          		t.Skip("EID_REPLAY_IN / EID_REPLAY_OUT")
+          	}
+          	CorpusHook = CorpusWriter(out)
+          	defer func() { CorpusHook = nil }()
+          	files, _ := filepath.Glob(filepath.Join(in, "*.pdf"))
+          	for _, f := range files {
+          		doc, err := os.ReadFile(f)
+          		if err != nil {
+          			t.Fatal(err)
+          		}
+          		extractWith(doc, profileOwnSigner)
+          		extractWith(doc, profileBroad)
+          	}
+          	t.Logf("replayed %d PDFs × 2 profiles", len(files))
+          }
+          GO
+      - name: Replay, pdf v0.1.4
+        working-directory: sdk
+        run: set -o pipefail; EID_REPLAY_IN="$RUNNER_TEMP/replay-in" EID_REPLAY_OUT="$RUNNER_TEMP/replay-a" go test -count=1 -v -run '^TestPDFLibReplay$' ./pades/internal/validate/ | tail -3
+      - name: SDK suite and replay, this pdf
         working-directory: sdk
         run: |
           go mod edit -replace=github.com/gerege-systems/pdf=../pdf
-          EID_VALIDATE_CORPUS="$RUNNER_TEMP/corpus-b" go test -count=1 -p 1 ./...
-      - name: Extract corpus byte-identical
+          go test -count=1 -p 1 ./...
+          set -o pipefail; EID_REPLAY_IN="$RUNNER_TEMP/replay-in" EID_REPLAY_OUT="$RUNNER_TEMP/replay-b" go test -count=1 -v -run '^TestPDFLibReplay$' ./pades/internal/validate/ | tail -3
+      - name: Extract replay byte-identical
         run: |
-          echo "corpus: $(ls "$RUNNER_TEMP/corpus-a" | wc -l) files, $(ls "$RUNNER_TEMP/corpus-a"/*.pdf | wc -l) PDFs"
-          diff -r "$RUNNER_TEMP/corpus-a" "$RUNNER_TEMP/corpus-b"
+          echo "replay output: $(ls "$RUNNER_TEMP/replay-a" | wc -l) / $(ls "$RUNNER_TEMP/replay-b" | wc -l) files"
+          diff -r "$RUNNER_TEMP/replay-a" "$RUNNER_TEMP/replay-b"
       - name: Object graph byte-identical
         run: |
           cd pdf/scripts/equiv

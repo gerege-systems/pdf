@@ -27,6 +27,7 @@ type testDoc struct {
 func (d testDoc) bytes() []byte {
 	var b bytes.Buffer
 	b.WriteString("%PDF-1.7\n")
+	b.WriteString(padComment)
 	ids := []int{}
 	for id := range d.plain {
 		ids = append(ids, id)
@@ -73,6 +74,15 @@ func (d testDoc) bytes() []byte {
 	b.Write(x.Bytes())
 	fmt.Fprintf(&b, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", offs[xid])
 	return b.Bytes()
+}
+
+// padComment keeps test documents above the 400 bytes the %%EOF search needs.
+var padComment = "%" + strings.Repeat("-", 400) + "\n"
+
+// xrefTablePDF is a one-object document with a classic xref table whose subsection is sub.
+func xrefTablePDF(sub string) string {
+	head := "%PDF-1.4\n" + padComment + "1 0 obj\n<< >>\nendobj\n"
+	return fmt.Sprintf("%sxref\n%s\n%010d 00000 n \ntrailer\n<< /Size 1 >>\nstartxref\n%d\n%%%%EOF\n", head, sub, len("%PDF-1.4\n"+padComment), len(head))
 }
 
 func deflate(data []byte) []byte {
@@ -413,8 +423,8 @@ func TestXrefBounds(t *testing.T) {
 		"W":            strings.Replace(doc, "/W [1 4 2]", "/W [1 4000000000 2]", 1),
 		"Index":        strings.Replace(doc, "/Size 3", "/Size 3 /Index [4000000000 3]", 1),
 		"negative W":   strings.Replace(doc, "/W [1 4 2]", "/W [1 -4 2]", 1),
-		"xref table":   "%PDF-1.4\n1 0 obj\n<< >>\nendobj\nxref\n4000000000 1\n0000000009 00000 n \ntrailer\n<< /Size 1 >>\nstartxref\n29\n%%EOF\n",
-		"xref table 2": "%PDF-1.4\n1 0 obj\n<< >>\nendobj\nxref\n8388608 1\n0000000009 00000 n \ntrailer\n<< /Size 1 >>\nstartxref\n29\n%%EOF\n",
+		"xref table":   xrefTablePDF("4000000000 1"),
+		"xref table 2": xrefTablePDF("8388608 1"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if bad == doc {
@@ -428,8 +438,10 @@ func TestXrefBounds(t *testing.T) {
 			}()
 		})
 	}
-	if _, err := NewReader(strings.NewReader(doc), int64(len(doc))); err != nil {
-		t.Fatalf("well-formed document: %v", err)
+	for _, good := range []string{doc, xrefTablePDF("0 1")} {
+		if _, err := NewReader(strings.NewReader(good), int64(len(good))); err != nil {
+			t.Fatalf("well-formed document: %v", err)
+		}
 	}
 }
 
