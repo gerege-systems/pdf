@@ -29,7 +29,7 @@ jobs:
           go-version: ${{ matrix.go }}
       - name: gofmt (files formatted since v0.1.5; name.go and ps.go keep their upstream layout)
         run: |
-          out=$(gofmt -l budget.go budget_test.go read.go lex.go depth_test.go lex_test.go scripts/equiv)
+          out=$(gofmt -l budget.go budget_test.go read.go lex.go depth_test.go lex_test.go hybrid.go hybrid_test.go scripts/equiv)
           test -z "$out" || { echo "$out"; exit 1; }
       - run: go vet ./...
       - run: go test -race ./...

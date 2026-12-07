@@ -521,11 +521,13 @@ func decodeInt(b []byte) int {
 }
 
 func readXrefTable(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
-	var table []xref
-
-	table, err := readXrefTableData(b, table)
+	// Sections newest first (startxref, then /Prev). A section's rows (and, for a hybrid section, the
+	// entries of its /XRefStm stream) are merged after the whole chain is read, in this order — for a
+	// file without /XRefStm exactly as the rows were applied while reading (hybrid.go).
+	h := &hybridChain{r: r}
+	sec, err := h.section(r.XrefInformation.StartPos, b)
 	if err != nil {
-		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: %v", err)
+		return nil, objptr{}, nil, err
 	}
 
 	// Get length of trailer keyword and newline.
@@ -540,6 +542,9 @@ func readXrefTable(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
 	trailer, ok := b.readObject().(dict)
 	if !ok {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: xref table not followed by trailer dictionary")
+	}
+	if err := h.hybrid(sec, trailer); err != nil {
+		return nil, objptr{}, nil, err
 	}
 
 	seenPrev := map[int64]bool{}
@@ -561,16 +566,24 @@ func readXrefTable(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
 		if tok != keyword("xref") {
 			return nil, objptr{}, nil, fmt.Errorf("malformed PDF: xref Prev does not point to xref")
 		}
-		table, err = readXrefTableData(b, table)
+		sec, err := h.section(off, b)
 		if err != nil {
-			return nil, objptr{}, nil, fmt.Errorf("malformed PDF: %v", err)
+			return nil, objptr{}, nil, err
 		}
 
 		trailer, ok := b.readObject().(dict)
 		if !ok {
 			return nil, objptr{}, nil, fmt.Errorf("malformed PDF: xref Prev table not followed by trailer dictionary")
 		}
+		if err := h.hybrid(sec, trailer); err != nil {
+			return nil, objptr{}, nil, err
+		}
 		prevoff = trailer["Prev"]
+	}
+
+	table, err := h.merge()
+	if err != nil {
+		return nil, objptr{}, nil, err
 	}
 
 	size, ok := trailer[name("Size")].(int64)
@@ -597,7 +610,16 @@ func readXrefTable(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
 	return table, objptr{}, trailer, nil
 }
 
-func readXrefTableData(b *buffer, table []xref) ([]xref, error) {
+// xrefRow — one row of a classic xref table, in file order.
+type xrefRow struct {
+	num  int
+	gen  int64
+	off  int64
+	used bool // 'n'
+}
+
+func readXrefTableData(b *buffer) ([]xrefRow, error) {
+	var rows []xrefRow
 	for {
 		tok := b.readToken()
 		if tok == keyword("trailer") {
@@ -620,18 +642,29 @@ func readXrefTableData(b *buffer, table []xref) ([]xref, error) {
 			if start < 0 || start > maxXrefEntries || x >= maxXrefEntries {
 				return nil, fmt.Errorf("malformed xref table: object number out of range")
 			}
-			for cap(table) <= x {
-				table = append(table[:cap(table)], xref{})
-			}
-			if len(table) <= x {
-				table = table[:x+1]
-			}
-			if alloc == "n" && table[x].offset == 0 {
-				table[x] = xref{ptr: objptr{uint32(x), uint16(gen)}, offset: int64(off)}
-			}
+			rows = append(rows, xrefRow{num: x, gen: gen, off: off, used: alloc == "n"})
 		}
 	}
-	return table, nil
+	return rows, nil
+}
+
+// applyXrefRows applies the rows of one section to table (newer sections already applied): a number
+// takes the first 'n' row whose slot still has offset 0. fixed marks slots set from a /XRefStm stream
+// (an object-stream member's offset is its index, possibly 0), which rows never overwrite.
+func applyXrefRows(table []xref, rows []xrefRow, fixed map[int]bool) []xref {
+	for _, row := range rows {
+		x := row.num
+		for cap(table) <= x {
+			table = append(table[:cap(table)], xref{})
+		}
+		if len(table) <= x {
+			table = table[:x+1]
+		}
+		if row.used && table[x].offset == 0 && !fixed[x] {
+			table[x] = xref{ptr: objptr{uint32(x), uint16(row.gen)}, offset: row.off}
+		}
+	}
+	return table
 }
 
 func findLastLine(buf []byte, s string) int {
