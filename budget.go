@@ -24,6 +24,11 @@ type Options struct {
 	// object stream is decoded once. 0 means DefaultMaxObjStmCache; a negative value disables
 	// the cache (every lookup decodes its object stream again, as v0.1.4 did).
 	MaxObjStmCache int64
+
+	// StrictXref applies the e-ID validator's cross-reference rules (xrefcheck.go) to every file:
+	// a document whose xref the validator rejects does not open. Files whose classic trailer has
+	// /XRefStm (hybrid-reference) are always read under these rules.
+	StrictXref bool
 }
 
 // DefaultMaxObjStmCache is the decoded object-stream bytes a Reader keeps by default.
