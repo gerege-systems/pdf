@@ -225,7 +225,8 @@ EOFDetect:
 		}
 		buf = bytes.TrimRight(buf, "\r\n\t ")
 		for {
-			if len(buf) == 5 {
+			// <= : a window of white space only trims to nothing (it panicked with a slice bound).
+			if len(buf) <= 5 {
 				break
 			}
 

@@ -8,7 +8,8 @@
   port; `docs/specs/hybrid-xref.md` R1–R4, R7, R8. Гинжинд `/XRefStm` бүхий (hybrid) файл үргэлж энэ дүрмээр уншигдаж,
   объектын хүснэгт нь validator-ийнхтэй ижил болно (Word-ийн хэлбэр нээгдэнэ, объект 5 нь ObjStm-ээс). Шинэ
   `Options.StrictXref` бүх файлд ижил дүрэм хэрэглэнэ (validator татгалзах xref → `NewReaderOptions` алдаа). `/XRefStm`-гүй
-  файл `StrictXref`-гүй үед өмнөхтэй яг ижил уншигдана.
+  файл `StrictXref`-гүй үед өмнөхтэй яг ижил уншигдана. `%%EOF` хайлтын цонх бүхэлдээ зай байхад `NewReader` slice-ийн
+  хязгаараар panic хийдэг байсныг зассан (цонхыг өргөсгөж үргэлжилнэ).
 - **Яагаад:** SDK signer validator-ийн татгалзах файлд гарын үсэг зурахгүй, хүлээн авах hybrid файлыг бүтэн харах; дүрэм
   нэг газар (validator-оос хуулсан), дахин синк хийхэд хялбар.
 - **Хаана:** `xrefcheck.go`, `read.go` (`newReader`, `readXrefTable` — `hybrid` тэмдэг), `budget.go` (`Options.StrictXref`),
