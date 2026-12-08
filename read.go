@@ -88,6 +88,7 @@ type Reader struct {
 	PDFVersion      string
 	budget          *Budget      // nil: no work limit
 	objstm          *objStmCache // nil: object streams are decoded on every lookup
+	hybrid          bool         // a classic trailer of the chain has /XRefStm (xrefcheck.go)
 }
 
 type ReaderXrefInformation struct {
@@ -168,7 +169,7 @@ func NewReader(f io.ReaderAt, size int64) (*Reader, error) {
 // to try. If pw returns the empty string, NewReaderEncrypted stops trying to decrypt
 // the file and returns an error.
 func NewReaderEncrypted(f io.ReaderAt, size int64, pw func() string) (*Reader, error) {
-	return newReader(f, size, pw, nil, newObjStmCache(0))
+	return newReader(f, size, pw, nil, newObjStmCache(0), false)
 }
 
 // NewReaderOptions opens a file for reading, using the data in f with the given total size,
@@ -189,10 +190,10 @@ func NewReaderOptions(f io.ReaderAt, size int64, opts *Options) (r *Reader, err 
 			}
 		}()
 	}
-	return newReader(f, size, opts.Password, opts.Budget, newObjStmCache(opts.MaxObjStmCache))
+	return newReader(f, size, opts.Password, opts.Budget, newObjStmCache(opts.MaxObjStmCache), opts.StrictXref)
 }
 
-func newReader(f io.ReaderAt, size int64, pw func() string, budget *Budget, cache *objStmCache) (*Reader, error) {
+func newReader(f io.ReaderAt, size int64, pw func() string, budget *Budget, cache *objStmCache, strict bool) (*Reader, error) {
 	buf := make([]byte, 10)
 	f.ReadAt(buf, 0)
 	if (!bytes.HasPrefix(buf, []byte("%PDF-1.")) || buf[7] < '0' || buf[7] > '7') && (!bytes.HasPrefix(buf, []byte("%PDF-2.")) || buf[7] < '0' || buf[7] > '0') {
@@ -224,7 +225,8 @@ EOFDetect:
 		}
 		buf = bytes.TrimRight(buf, "\r\n\t ")
 		for {
-			if len(buf) == 5 {
+			// <= : a window of white space only trims to nothing (it panicked with a slice bound).
+			if len(buf) <= 5 {
 				break
 			}
 
@@ -303,6 +305,16 @@ EOFDetect:
 	r.xref = xref
 	r.trailer = trailer
 	r.trailerptr = trailerptr
+	// Hybrid files (and every file with Options.StrictXref) are read under the e-ID validator's
+	// cross-reference rules; a hybrid file's table becomes the validator's (xrefcheck.go).
+	if strict || r.hybrid {
+		if err := r.checkXref(); err != nil {
+			if budget != nil && budget.Err() != nil {
+				return nil, budget.Err()
+			}
+			return nil, err
+		}
+	}
 	if trailer["Encrypt"] == nil {
 		return r, nil
 	}
@@ -541,6 +553,7 @@ func readXrefTable(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
 	if !ok {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: xref table not followed by trailer dictionary")
 	}
+	r.hybrid = r.hybrid || trailer["XRefStm"] != nil
 
 	seenPrev := map[int64]bool{}
 
@@ -570,6 +583,7 @@ func readXrefTable(r *Reader, b *buffer) ([]xref, objptr, dict, error) {
 		if !ok {
 			return nil, objptr{}, nil, fmt.Errorf("malformed PDF: xref Prev table not followed by trailer dictionary")
 		}
+		r.hybrid = r.hybrid || trailer["XRefStm"] != nil
 		prevoff = trailer["Prev"]
 	}
 
